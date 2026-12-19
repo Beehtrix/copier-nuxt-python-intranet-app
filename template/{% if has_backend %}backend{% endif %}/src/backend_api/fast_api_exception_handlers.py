@@ -19,6 +19,7 @@ from fastapi import status
 from fastapi.dependencies.models import Dependant  # 'dependant' is FastAPI's term  # spellchecker:disable-line
 from fastapi.dependencies.utils import get_flat_params
 from fastapi.dependencies.utils import get_validation_alias
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -39,6 +40,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 from starlette.routing import compile_path
+from starlette.websockets import WebSocket
 from uuid_utils import uuid7
 
 from .camel_case_model import CamelCaseModel
@@ -363,6 +365,46 @@ def _validation_summary(issues: list[ValidationIssue]) -> str:
     return summary
 
 
+_BODY_DESCRIBING_HEADER_NAMES = frozenset({"content-length", "content-encoding", "transfer-encoding", "content-type"})
+
+
+def _body_is_allowed(status_code: int) -> bool:
+    if status_code < 200:
+        return False
+    if status_code == status.HTTP_204_NO_CONTENT:
+        return False
+    if status_code == status.HTTP_304_NOT_MODIFIED:
+        return False
+    return True
+
+
+def _safe_http_exception_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Keep only headers a problem response can safely send, logging each header it drops."""
+    safe_headers: dict[str, str] = {}
+    if headers is None:
+        return safe_headers
+    for name, value in headers.items():
+        lowercase_name = name.lower()
+        if lowercase_name in _BODY_DESCRIBING_HEADER_NAMES:
+            logger.warning(f"Dropping HTTPException header {name!r}: it describes a body the handler builds itself")
+            continue
+        if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+            logger.warning(f"Dropping HTTPException header {name!r}: its name or value contains a line break")
+            continue
+        try:
+            _ = name.encode("latin-1")
+        except UnicodeEncodeError:
+            logger.warning(f"Dropping HTTPException header {name!r}: its name is not latin-1 encodable")
+            continue
+        try:
+            _ = value.encode("latin-1")
+        except UnicodeEncodeError:
+            logger.warning(f"Dropping HTTPException header {name!r}: its value is not latin-1 encodable")
+            continue
+        safe_headers[name] = value
+    return safe_headers
+
+
 class ExceptionHandler:
     def __init__(self, app: FastAPI):
         super().__init__()
@@ -384,17 +426,22 @@ class ExceptionHandler:
         # TODO: consider if more dynamic headers would need to be used for some complex CORS setups
         self._cors_headers = generator.simple_headers
 
-    def handle_http_exception(self, request: Request, exc: Exception) -> JSONResponse:
+    def handle_http_exception(self, request: Request, exc: Exception) -> Response:
         assert isinstance(exc, HTTPException), f"Expected HTTPException, got {type(exc)}"
-        occurrence = _occurrence_of(request)
+        if isinstance(request, WebSocket):
+            occurrence = _Occurrence(trace_id=str(uuid7()), path=request.url.path)
+            method = "WEBSOCKET"
+        else:
+            occurrence = _occurrence_of(request)
+            method = request.method
         # starlette annotates HTTPException.detail as str, but FastAPI's subclass widens it to Any, so a route
         # can raise one carrying a dict or list. RFC 9457 requires detail to be a string, and json.dumps keeps
         # such a payload readable as JSON rather than rendering it as a Python repr.
         if isinstance(exc.detail, str):
             detail = exc.detail
         else:
-            detail = json.dumps(exc.detail)
-        message = f"{exc.__class__.__name__} on {request.method} {occurrence.path} [urn:uuid:{occurrence.trace_id}]"
+            detail = json.dumps(jsonable_encoder(exc.detail), ensure_ascii=False)
+        message = f"{exc.__class__.__name__} on {method} {occurrence.path} [urn:uuid:{occurrence.trace_id}]"
         # A 4xx is an expected client-facing outcome: the status and detail say everything a traceback would, and a
         # client retrying one every few seconds would otherwise fill the rotated log files with identical tracebacks.
         if exc.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR:
@@ -407,6 +454,19 @@ class ExceptionHandler:
             logger.warning(f"{message} {exc.status_code}: {_short_single_line(detail)}{cause}")
         else:
             logger.warning(message, exc_info=exc)
+        safe_headers = _safe_http_exception_headers(exc.headers)
+        if exc.status_code == status.HTTP_405_METHOD_NOT_ALLOWED:
+            allowed_methods = self._allowed_methods_for_path(request.url.path)
+            if len(allowed_methods) > 0:
+                names_to_remove: list[str] = []
+                for name in safe_headers:
+                    if name.lower() == "allow":
+                        names_to_remove.append(name)
+                for name in names_to_remove:
+                    del safe_headers[name]
+                safe_headers["Allow"] = ", ".join(allowed_methods)
+        if not _body_is_allowed(exc.status_code):
+            return Response(status_code=exc.status_code, headers=self._headers_with_cors(safe_headers))
         problem = _problem(
             title=problem_title(exc.status_code),
             status_code=exc.status_code,
@@ -414,19 +474,52 @@ class ExceptionHandler:
             occurrence=occurrence,
             exc_type=exc.__class__.__name__,
         )
-        return self._json_response(listing_its_validation_issues(problem))
+        return self._json_response(listing_its_validation_issues(problem), headers=safe_headers)
 
     def register(self):
         self._app.add_exception_handler(HTTPException, self.handle_http_exception)
         self._app.add_exception_handler(RequestValidationError, self.handle_validation_exception)
         self._app.add_exception_handler(Exception, self.handle_unhandled_exception)
 
-    def _json_response(self, problem: ProblemDetails) -> JSONResponse:
+    def _allowed_methods_for_path(self, path: str) -> list[str]:
+        allowed_methods: list[str] = []
+        for route_context in iter_route_contexts(self._app.routes):
+            path_format = route_context.path_format
+            if path_format is None:
+                continue
+            path_regex, _, _ = compile_path(path_format)
+            if path_regex.match(path) is None:
+                continue
+            methods = route_context.methods
+            if methods is None:
+                continue
+            for method in sorted(methods):
+                if method not in allowed_methods:
+                    allowed_methods.append(method)
+        return allowed_methods
+
+    def _headers_with_cors(self, headers: Mapping[str, str]) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        present_lowercase_names: set[str] = set()
+        for name, value in headers.items():
+            merged[name] = value
+            present_lowercase_names.add(name.lower())
+        for name, value in self._cors_headers.items():
+            if name.lower() in present_lowercase_names:
+                continue
+            merged[name] = value
+        return merged
+
+    def _json_response(self, problem: ProblemDetails, *, headers: Mapping[str, str] | None = None) -> JSONResponse:
+        if headers is None:
+            merged_headers = self._headers_with_cors({})
+        else:
+            merged_headers = self._headers_with_cors(headers)
         return JSONResponse(
             status_code=problem.status,
             content=problem.model_dump(by_alias=True, mode="json"),
             media_type=PROBLEM_JSON_MEDIA_TYPE,
-            headers=self._cors_headers,
+            headers=merged_headers,
         )
 
     def handle_validation_exception(self, request: Request, exc: Exception) -> JSONResponse:
